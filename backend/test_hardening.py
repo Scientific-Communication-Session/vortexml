@@ -29,7 +29,7 @@ from app import app, socketio, limiter, _jobs, _device_busy, _states, UPLOAD_DIR
 import claude_models                                                                 # noqa: E402
 import rag                                                                           # noqa: E402
 import upload_limits                                                                 # noqa: E402
-from models import User, Project, SalesInquiry                                       # noqa: E402
+from models import User, Project, SalesInquiry, Device, ChatMessage                  # noqa: E402
 from training_engine import WEIGHTS_DIR                                              # noqa: E402
 
 PASS, FAIL = "[ PASS ]", "[ FAIL ]"
@@ -234,6 +234,8 @@ def main():
     expect(job_id in _jobs and _device_busy.get(shared) == job_id, "forged node events do not end someone's run")
     expect(_sha(path) == before, "or write over their weights")
     intruder.disconnect()
+
+    _node_event_checks()
 
     print("\nOne caller cannot take the whole queue; a stranger does not learn a run's name")
     extra = [_start(alice, f"Q{i}", epochs=2).status_code for i in range(3)]
@@ -471,6 +473,78 @@ def _upload_limit_checks(client):
     expect(r.status_code == 400 and "the limit is" in r.get_json()["error"], "a prediction file over the size limit -> 400")
     r = _upload(client, b"a,b\n" + b"1,2\n" * 5001, "rows.csv", url)
     expect(r.status_code == 400 and "Too many rows" in r.get_json()["error"], "more than 5000 rows -> 400")
+
+
+def _node_for(client, nickname):
+    """Register a personal node for this account and connect its agent."""
+    dev = client.post("/api/devices", json={"nickname": nickname}).get_json()["device"]
+    with app.app_context():
+        token = Device.query.get(dev["id"]).token
+    agent = socketio.test_client(app, flask_test_client=_visitor())
+    agent.emit("node_register", {"token": token, "specs": {}})
+    return dev["id"], agent
+
+
+def _node_event_checks():
+    print("\nA node's answers are taken only from the node the work was sent to")
+    gina = _signup("gina@example.com")
+    hugo = _signup("hugo@example.com")
+    gina_dev, gina_node = _node_for(gina, "Gina's box")
+    hugo_dev, hugo_node = _node_for(hugo, "Hugo's box")
+    browser = socketio.test_client(app, flask_test_client=_visitor())
+    conv = gina.post("/api/conversations", json={"title": "Mine", "device_id": gina_dev}).get_json()["conversation"]
+
+    def messages():
+        with app.app_context():
+            return ChatMessage.query.filter_by(conversation_id=conv["id"], role="assistant").count()
+
+    jobs = {
+        "chat": (app_module._chat_jobs, "node_chat_complete",
+                 {"conversation_id": conv["id"], "room": "rag:chat00000001", "citations": [], "model": "m"}),
+        "rag": (app_module._rag_jobs, "node_rag_complete",
+                {"citations": [], "chunks": [], "backend": "ollama", "model": "m", "room": "rag:rag000000001"}),
+        "predict": (app_module._predict_jobs, "node_predict_complete", {"device": "Gina's box", "room": "predict:p1"}),
+        "download": (app_module._rag_download_cancels, "node_rag_download_complete",
+                     {"node_sid": "x", "user_id": _uid("gina@example.com")}),
+    }
+    for name, (registry, event, entry) in jobs.items():
+        job_id = f"{name}-gina-job"
+        registry[job_id] = {**entry, "device_id": gina_dev}
+        payload = {"job_id": job_id, "text": "forged answer", "predictions": [1], "inventory": {"ollama": ["evil"]}}
+        browser.emit(event, payload)
+        hugo_node.emit(event, payload)
+        expect(job_id in registry, f"{name}: a browser and another account's node cannot answer for it")
+        gina_node.emit(event, {"job_id": job_id, "text": "the real answer", "predictions": []})
+        expect(job_id not in registry, f"{name}: its own node can")
+    expect(messages() == 1, "only the real answer was saved in the conversation")
+    browser.emit("node_chat_complete", ["not", "an", "object"])
+    browser.emit("node_rag_stats", {"job_id": ["a"]})
+    expect(browser.is_connected(), "malformed node events are ignored")
+
+    print("\nOnly the conversation's owner can stop its reply")
+    app_module._chat_jobs["stopme000001"] = {"conversation_id": conv["id"], "room": "rag:stopme000001"}
+    stranger = socketio.test_client(app, flask_test_client=hugo)
+    stranger.emit("chat_stop", {"job_id": "stopme000001"})
+    expect("stopme000001" not in app_module._chat_cancel, "another account cannot stop it")
+    owner = socketio.test_client(app, flask_test_client=gina)
+    owner.emit("chat_stop", {"job_id": "stopme000001"})
+    expect("stopme000001" in app_module._chat_cancel, "the owner can")
+    app_module._chat_jobs.pop("stopme000001", None)
+    app_module._chat_cancel.discard("stopme000001")
+
+    print("\nOnly the account that started a download can cancel it")
+    app_module._rag_download_cancels["dl0000000001"] = {"node_sid": gina_node.eio_sid, "device_id": gina_dev,
+                                                       "user_id": _uid("gina@example.com")}
+    r = hugo.post(f"/api/rag/devices/{hugo_dev}/models/download/cancel", json={"job_id": "dl0000000001"})
+    expect(r.get_json()["status"] == "not_found", "another account's cancel does not reach it")
+    r = gina.post(f"/api/rag/devices/{gina_dev}/models/download/cancel", json={"job_id": "dl0000000001"})
+    expect(r.get_json()["status"] == "cancelling", "the owner's does")
+    app_module._rag_download_cancels.pop("dl0000000001", None)
+
+    for c in (browser, gina_node, hugo_node, stranger, owner):
+        c.disconnect()
+    for c in (gina, hugo):
+        c.delete("/api/auth/account", json={"password": PASSWORD})
 
 
 def _email_of(client):

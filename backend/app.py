@@ -387,10 +387,14 @@ _MAX_PREDICT_ROWS = 5000          # rows in one prediction request
 # with the weights it has, like an early stop).
 _SHARED_MAX_EPOCHS = int(os.environ.get("VORTEX_SHARED_MAX_EPOCHS", 5000))
 _SHARED_MAX_RUN_SECONDS = int(os.environ.get("VORTEX_SHARED_MAX_RUN_SECONDS", 15 * 60))
-_rag_jobs = {}     # job_id -> {citations, chunks, backend, model, room} for remote RAG queries
-_rag_download_cancels = {}  # job_id -> threading.Event() for in-flight model downloads (local + remote)
-_chat_jobs = {}    # job_id -> {conversation_id, owner_user_id, citations, model, room} for remote chat turns
-_predict_jobs = {} # job_id -> {device, room} for remote neural-net inference
+# Work handed to a node agent records `device_id`, the node it was sent to: the
+# node's replies are only taken from that node (see `_from_its_node`).
+_rag_jobs = {}     # job_id -> {citations, chunks, backend, model, room, device_id} for remote RAG queries
+# job_id -> {"user_id", "event": threading.Event} (download on the shared device)
+#        or {"user_id", "node_sid", "device_id"} (download on a node)
+_rag_download_cancels = {}
+_chat_jobs = {}    # job_id -> {conversation_id, room, ...; device_id for a turn on a node}
+_predict_jobs = {} # job_id -> {device, room, device_id} for remote neural-net inference
 
 
 # Anonymous working-state lives only in memory; without eviction every
@@ -1817,7 +1821,7 @@ def predict_project(project_id):
         job_id = uuid.uuid4().hex[:12]
         room = f"predict:{job_id}"
         _join_job_room(socket_id, room)
-        _predict_jobs[job_id] = {"device": device.nickname, "room": room}
+        _predict_jobs[job_id] = {"device": device.nickname, "room": room, "device_id": device.id}
         # Rows from a CSV upload can carry numpy scalars (np.int64, np.bool_) that
         # the socket's JSON encoder can't serialize — coerce to plain Python first.
         rows_payload = _json.loads(_json.dumps(
@@ -2138,7 +2142,7 @@ def rag_download_model(device_id):
 
     if device.is_shared:
         cancel_event = threading.Event()
-        _rag_download_cancels[job_id] = cancel_event
+        _rag_download_cancels[job_id] = {"event": cancel_event, "user_id": user.id}
 
         def run():
             socketio.emit("rag_download",
@@ -2173,7 +2177,8 @@ def rag_download_model(device_id):
     if not node:
         return jsonify({"error": f"'{device.nickname}' is offline. Start its node agent."}), 409
     # Track the device sid so the cancel endpoint can target the right node.
-    _rag_download_cancels[job_id] = {"node_sid": node["sid"]}
+    _rag_download_cancels[job_id] = {"node_sid": node["sid"], "device_id": device.id,
+                                     "user_id": user.id}
     socketio.emit("node_rag_download", {"job_id": job_id, "backend": backend, "model": model},
                   room=node["sid"])
     return jsonify({"status": "downloading", "mode": "remote", "job_id": job_id, "room": room})
@@ -2193,14 +2198,15 @@ def rag_cancel_download(device_id):
     if not job_id:
         return jsonify({"error": "job_id is required"}), 400
 
-    entry = _rag_download_cancels.get(job_id)
-    if entry is None:
-        # Already finished/cancelled — treat as success so the UI can reset.
+    entry = _rag_download_cancels.get(job_id) if isinstance(job_id, str) else None
+    if entry is None or entry.get("user_id") != user.id:
+        # Already finished/cancelled (or someone else's) — answer as for a
+        # download that is over, so the UI can reset.
         return jsonify({"status": "not_found", "job_id": job_id})
 
-    if isinstance(entry, threading.Event):
-        entry.set()  # local download: the background task observes this and aborts
-    elif isinstance(entry, dict) and entry.get("node_sid"):
+    if entry.get("event") is not None:
+        entry["event"].set()  # local download: the background task observes this and aborts
+    elif entry.get("node_sid"):
         socketio.emit("node_rag_download_cancel", {"job_id": job_id}, room=entry["node_sid"])
     return jsonify({"status": "cancelling", "job_id": job_id})
 
@@ -2286,7 +2292,8 @@ def query_kb(kb_id):
             return jsonify({"answer": "Nothing relevant in this knowledge base yet.",
                             "citations": [], "chunks": [], "backend": backend, "model": model})
         _rag_jobs[job_id] = {"citations": ctx["citations"], "chunks": ctx["hits"],
-                             "backend": backend, "model": model, "room": room}
+                             "backend": backend, "model": model, "room": room,
+                             "device_id": device.id}
         socketio.emit("node_rag_query", {
             "job_id": job_id, "backend": backend, "model": model,
             "system": ctx["system"], "user": ctx["user"],
@@ -2506,7 +2513,8 @@ def _dispatch_chat(conv, user, messages, citations, socket_id, temperature):
         if not node:
             return jsonify({"error": f"'{device.nickname}' is offline. Start its node agent."}), 409
         _chat_jobs[job_id] = {"conversation_id": conv.id, "owner_user_id": user.id,
-                              "citations": citations, "model": conv.model, "room": room}
+                              "citations": citations, "model": conv.model, "room": room,
+                              "device_id": device.id}
         socketio.emit("node_chat", {
             "job_id": job_id, "backend": conv.backend, "model": conv.model,
             "messages": messages, "temperature": temperature, "max_tokens": 700,
@@ -2587,9 +2595,14 @@ def regenerate_message(conv_id):
 
 @socketio.on("chat_stop")
 def on_chat_stop(data):
-    """Browser asked to stop an in-flight streaming reply."""
-    jid = (data or {}).get("job_id")
-    if jid:
+    """Browser asked to stop an in-flight streaming reply — its own only."""
+    jid = data.get("job_id") if isinstance(data, dict) else None
+    job = _chat_jobs.get(jid) if isinstance(jid, str) else None
+    if job is None:
+        return
+    _drop_stale_login()
+    conv = db.session.get(Conversation, job["conversation_id"])
+    if conv is not None and conv.user_id == session.get("user_id"):
         _chat_cancel.add(jid)
 
 
@@ -3347,139 +3360,174 @@ def on_node_rag_inventory(data):
         _nodes[dev_id]["rag_inventory"] = (data or {}).get("inventory") or {}
 
 
+def _from_its_node(registry, data, pop=False):
+    """The entry in `registry` a node event is about — but only when the sender
+    is the node agent that work was sent to; otherwise None.
+
+    A RAG answer, a chat turn, a prediction or a model download on a node is
+    keyed by a random job id, and these events arrive on the socket endpoint
+    every browser connects to. Without this check anyone who learned or guessed
+    a job id could put words in someone's conversation or results on their page.
+    """
+    job_id = data.get("job_id") if isinstance(data, dict) else None
+    entry = registry.get(job_id) if isinstance(job_id, str) else None
+    if not isinstance(entry, dict) or entry.get("device_id") is None:
+        return None
+    if _node_sids.get(request.sid) != entry["device_id"]:
+        return None
+    if pop:
+        registry.pop(job_id, None)
+    return entry
+
+
+def _text(value, default=""):
+    return value if isinstance(value, str) else default
+
+
+def _obj(value):
+    return value if isinstance(value, dict) else {}
+
+
 @socketio.on("node_rag_download_progress")
 def on_node_rag_download_progress(data):
-    data = data or {}
+    if not _from_its_node(_rag_download_cancels, data):
+        return
     progress = data.get("progress")
     if isinstance(progress, dict):
         payload = progress  # new structured shape — relay as-is
     else:
         # Backwards-tolerant: an older node sends {"status": "<free text>"}.
-        payload = {"status": "downloading", "phase": data.get("status", ""),
+        payload = {"status": "downloading", "phase": _text(data.get("status")),
                    "downloaded_bytes": 0, "total_bytes": None,
                    "percent": None, "speed_bps": None}
-    socketio.emit("rag_download", payload, room=f"rag:{data.get('job_id')}")
+    socketio.emit("rag_download", payload, room=f"rag:{data['job_id']}")
 
 
 @socketio.on("node_rag_download_complete")
 def on_node_rag_download_complete(data):
-    data = data or {}
-    _rag_download_cancels.pop(data.get("job_id"), None)
-    dev_id = _node_sids.get(request.sid)
-    if dev_id is not None and dev_id in _nodes and data.get("inventory"):
-        _nodes[dev_id]["rag_inventory"] = data["inventory"]
-    catalog = rag.device_model_catalog(data.get("inventory")) if data.get("inventory") else []
+    entry = _from_its_node(_rag_download_cancels, data, pop=True)
+    if not entry:
+        return
+    inventory = data.get("inventory")
+    inventory = inventory if isinstance(inventory, dict) and inventory else None
+    if inventory and entry["device_id"] in _nodes:
+        _nodes[entry["device_id"]]["rag_inventory"] = inventory
+    catalog = rag.device_model_catalog(inventory) if inventory else []
     socketio.emit("rag_download_complete", {"model": data.get("model"), "catalog": catalog},
-                  room=f"rag:{data.get('job_id')}")
+                  room=f"rag:{data['job_id']}")
 
 
 @socketio.on("node_rag_download_error")
 def on_node_rag_download_error(data):
-    data = data or {}
-    _rag_download_cancels.pop(data.get("job_id"), None)
-    room = f"rag:{data.get('job_id')}"
+    if not _from_its_node(_rag_download_cancels, data, pop=True):
+        return
+    room = f"rag:{data['job_id']}"
     if data.get("cancelled"):
         socketio.emit("rag_download_cancelled",
                       {"model": data.get("model"),
-                       "error": data.get("error", "Download cancelled"),
+                       "error": _text(data.get("error"), "Download cancelled"),
                        "cancelled": True}, room=room)
     else:
-        socketio.emit("rag_download_error", {"error": data.get("error", "Download failed")},
+        socketio.emit("rag_download_error", {"error": _text(data.get("error"), "Download failed")},
                       room=room)
 
 
 @socketio.on("node_rag_stats")
 def on_node_rag_stats(data):
-    data = data or {}
-    socketio.emit("rag_stats", data.get("stats") or {}, room=f"rag:{data.get('job_id')}")
+    job = _from_its_node(_rag_jobs, data)
+    if job:
+        socketio.emit("rag_stats", _obj(data.get("stats")), room=job["room"])
 
 
 @socketio.on("node_rag_complete")
 def on_node_rag_complete(data):
     """A node finished generating: merge the centrally-built citations and push
     the final answer to the browser room."""
-    data = data or {}
-    job = _rag_jobs.pop(data.get("job_id"), None)
-    room = job["room"] if job else f"rag:{data.get('job_id')}"
+    job = _from_its_node(_rag_jobs, data, pop=True)
+    if not job:
+        return
     socketio.emit("rag_answer", {
-        "answer": (data.get("text") or "").strip(),
-        "citations": job["citations"] if job else [],
-        "chunks": job["chunks"] if job else [],
-        "backend": job["backend"] if job else data.get("backend"),
-        "model": data.get("model") or (job["model"] if job else None),
-        "stats": data.get("stats"),
-    }, room=room)
+        "answer": _text(data.get("text")).strip(),
+        "citations": job["citations"],
+        "chunks": job["chunks"],
+        "backend": job["backend"],
+        "model": _text(data.get("model")) or job["model"],
+        "stats": _obj(data.get("stats")),
+    }, room=job["room"])
 
 
 @socketio.on("node_rag_error")
 def on_node_rag_error(data):
-    data = data or {}
-    _rag_jobs.pop(data.get("job_id"), None)
-    socketio.emit("rag_error", {"error": data.get("error", "Remote generation failed")},
-                  room=f"rag:{data.get('job_id')}")
+    job = _from_its_node(_rag_jobs, data, pop=True)
+    if job:
+        socketio.emit("rag_error", {"error": _text(data.get("error"), "Remote generation failed")},
+                      room=job["room"])
 
 
 @socketio.on("node_predict_stats")
 def on_node_predict_stats(data):
-    data = data or {}
-    socketio.emit("predict_stats", data.get("stats") or {}, room=f"predict:{data.get('job_id')}")
+    job = _from_its_node(_predict_jobs, data)
+    if job:
+        socketio.emit("predict_stats", _obj(data.get("stats")), room=job["room"])
 
 
 @socketio.on("node_predict_complete")
 def on_node_predict_complete(data):
     """A node finished a forward pass: push the predictions + resource use out."""
-    data = data or {}
-    jid = data.get("job_id")
-    job = _predict_jobs.pop(jid, None)
+    job = _from_its_node(_predict_jobs, data, pop=True)
+    if not job:
+        return
+    predictions = data.get("predictions")
     socketio.emit("predict_result", {
         "task_type": data.get("task_type"),
         "target_col": data.get("target_col"),
         "count": data.get("count"),
-        "predictions": data.get("predictions") or [],
+        "predictions": predictions if isinstance(predictions, list) else [],
         "evaluation": data.get("evaluation"),
         "resource": data.get("resource"),
-        "device": job["device"] if job else None,
-    }, room=f"predict:{jid}")
+        "device": job["device"],
+    }, room=job["room"])
 
 
 @socketio.on("node_predict_error")
 def on_node_predict_error(data):
-    data = data or {}
-    _predict_jobs.pop(data.get("job_id"), None)
-    socketio.emit("predict_error", {"error": data.get("error", "Remote prediction failed")},
-                  room=f"predict:{data.get('job_id')}")
+    job = _from_its_node(_predict_jobs, data, pop=True)
+    if job:
+        socketio.emit("predict_error", {"error": _text(data.get("error"), "Remote prediction failed")},
+                      room=job["room"])
 
 
 @socketio.on("node_chat_complete")
 def on_node_chat_complete(data):
     """A node finished a chat turn: persist the assistant message + push it out."""
-    data = data or {}
-    job = _chat_jobs.pop(data.get("job_id"), None)
-    room = job["room"] if job else f"rag:{data.get('job_id')}"
-    text = (data.get("text") or "").strip()
-    stats = data.get("stats") or {}
+    job = _from_its_node(_chat_jobs, data, pop=True)
+    if not job:
+        return
+    text = _text(data.get("text")).strip()
+    stats = _obj(data.get("stats"))
     payload = {"role": "assistant", "content": text}
-    if job:
-        conv = Conversation.query.get(job["conversation_id"])
-        if conv:
-            msg = ChatMessage(
-                conversation_id=conv.id, role="assistant", content=text,
-                tokens=stats.get("tokens"), tokens_per_second=stats.get("tokens_per_second"),
-                model=job.get("model"),
-                citations=_json.dumps(job["citations"]) if job.get("citations") else None)
-            db.session.add(msg)
-            conv.updated_at = _utcnow()
-            db.session.commit()
-            payload = msg.to_dict()
-    socketio.emit("chat_answer", {"message": payload, "stats": stats}, room=room)
+    conv = db.session.get(Conversation, job["conversation_id"])
+    if conv:
+        tokens, tps = stats.get("tokens"), stats.get("tokens_per_second")
+        msg = ChatMessage(
+            conversation_id=conv.id, role="assistant", content=text,
+            tokens=tokens if isinstance(tokens, int) and not isinstance(tokens, bool) else None,
+            tokens_per_second=tps if isinstance(tps, (int, float)) and not isinstance(tps, bool) else None,
+            model=job.get("model"),
+            citations=_json.dumps(job["citations"]) if job.get("citations") else None)
+        db.session.add(msg)
+        conv.updated_at = _utcnow()
+        db.session.commit()
+        payload = msg.to_dict()
+    socketio.emit("chat_answer", {"message": payload, "stats": stats}, room=job["room"])
 
 
 @socketio.on("node_chat_error")
 def on_node_chat_error(data):
-    data = data or {}
-    _chat_jobs.pop(data.get("job_id"), None)
-    socketio.emit("chat_error", {"error": data.get("error", "Remote chat failed")},
-                  room=f"rag:{data.get('job_id')}")
+    job = _from_its_node(_chat_jobs, data, pop=True)
+    if job:
+        socketio.emit("chat_error", {"error": _text(data.get("error"), "Remote chat failed")},
+                      room=job["room"])
 
 
 def _node_job(data):

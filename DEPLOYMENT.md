@@ -304,7 +304,11 @@ owner's jobs. Queued runs keep a private copy of their dataset.
   .xlsx, .docx or .pptx that unpacks to more than 200 MB is refused before it
   is parsed. Each is a 400 that says which limit it hit.
 - **Node events** (`node_relay`, `node_complete`, …) are only accepted from the
-  socket that registered as the node the run was sent to.
+  socket that registered as the node the run was sent to. The same holds for
+  the RAG, chat, prediction and model-download replies (`node_rag_*`,
+  `node_chat_*`, `node_predict_*`): each job records the device it was sent
+  to. Stopping a chat reply and cancelling a download are limited to the
+  account that started them.
 - **Runs on the shared device** have at most 5,000 epochs (more is a 400) and
   15 minutes; a run that reaches the time limit stops at the end of that epoch
   and is saved like an early stop. `VORTEX_SHARED_MAX_EPOCHS` and
