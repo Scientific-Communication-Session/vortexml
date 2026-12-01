@@ -298,6 +298,10 @@ owner's jobs. Queued runs keep a private copy of their dataset.
   when the server starts (nothing in memory points at it any more).
 - **Node events** (`node_relay`, `node_complete`, …) are only accepted from the
   socket that registered as the node the run was sent to.
+- **Runs on the shared device** have at most 5,000 epochs (more is a 400) and
+  15 minutes; a run that reaches the time limit stops at the end of that epoch
+  and is saved like an early stop. `VORTEX_SHARED_MAX_EPOCHS` and
+  `VORTEX_SHARED_MAX_RUN_SECONDS` change them. Personal nodes have neither.
 - **Which Claude model** is not written in the code. `backend/claude_models.py`
   asks the Models API for the newest Opus and the newest Sonnet when the server
   starts and every six hours after (the log line `Claude models in use: …` says

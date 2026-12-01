@@ -379,6 +379,12 @@ _MAX_ACTIVE_JOBS = 3         # one caller's runs, training + waiting, at a time
 _MAX_QUEUE_LENGTH = 25       # runs waiting for one device
 _MAX_LAYER_PRODUCT = 10_000_000   # sum of (width × next width) over a network's layers
 _MAX_MODEL_PARAMS = 50_000_000    # checked on the built model, for the shared device
+# The shared device is one machine everybody waits for. A personal node trains
+# whatever its owner asks; here a run has an end. The epoch cap refuses the
+# request up front; the time cap ends a run that is slow per epoch (it completes
+# with the weights it has, like an early stop).
+_SHARED_MAX_EPOCHS = int(os.environ.get("VORTEX_SHARED_MAX_EPOCHS", 5000))
+_SHARED_MAX_RUN_SECONDS = int(os.environ.get("VORTEX_SHARED_MAX_RUN_SECONDS", 15 * 60))
 _rag_jobs = {}     # job_id -> {citations, chunks, backend, model, room} for remote RAG queries
 _rag_download_cancels = {}  # job_id -> threading.Event() for in-flight model downloads (local + remote)
 _chat_jobs = {}    # job_id -> {conversation_id, owner_user_id, citations, model, room} for remote chat turns
@@ -1004,6 +1010,12 @@ def start_training():
     owner_user_id = session.get("user_id")
     if not device.is_shared and device.user_id != owner_user_id:
         return jsonify({"error": "That device is not linked to your account"}), 403
+    if device.is_shared and st["model_config"].get("epochs", 0) > _SHARED_MAX_EPOCHS:
+        return jsonify({"error": f"A run on the shared device can have at most "
+                                 f"{_SHARED_MAX_EPOCHS:,} epochs, and stops after "
+                                 f"{_SHARED_MAX_RUN_SECONDS // 60} minutes. Lower the "
+                                 f"epochs (early stopping helps), or train on your "
+                                 f"own device."}), 400
 
     # Snapshot everything this run needs out of the per-user state, so the
     # background task, the queue, and socket relays don't depend on state
@@ -2980,6 +2992,7 @@ def _start_local_job(job):
                 data["task_type"], config, emitter,
                 input_dim=data["input_dim"], output_dim=data["output_dim"],
                 device=torch_device, room=job["room"],
+                max_seconds=_SHARED_MAX_RUN_SECONDS,
             )
         except Exception as e:
             error = str(e)

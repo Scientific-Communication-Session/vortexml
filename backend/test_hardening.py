@@ -24,6 +24,7 @@ _TMPDB.close()
 os.environ["SQLALCHEMY_DATABASE_URI"] = "sqlite:///" + _TMPDB.name
 os.environ.setdefault("VORTEX_USE_SQLITE", "1")
 
+import app as app_module                                                             # noqa: E402
 from app import app, socketio, limiter, _jobs, _device_busy, _states, UPLOAD_DIR   # noqa: E402
 import claude_models                                                                 # noqa: E402
 import rag                                                                           # noqa: E402
@@ -220,7 +221,7 @@ def main():
     expect(len(names) == 2 and len(set(names)) == 2, "two runs with the same name and settings get two files")
 
     print("\nA browser cannot speak for a node agent")
-    job_id = _start(alice, "Long", epochs=100000).get_json()["job_id"]
+    job_id = _start(alice, "Long", epochs=5000).get_json()["job_id"]
     _wait(lambda: _jobs.get(job_id, {}).get("epoch", 0) > 0)
     shared = _jobs[job_id]["device_id"]
     intruder = socketio.test_client(app, flask_test_client=_visitor())
@@ -257,6 +258,8 @@ def main():
     expect(last.get("status") in ("error", "complete"), f"the run ended ({last.get('status')})")
     if last.get("status") == "error":
         expect("diverged" in json.dumps(last).lower(), "with a message that says it diverged")
+
+    _training_limit_checks(bob)
 
     for c in (alice, bob, dave):
         c.delete("/api/auth/account", json={"password": PASSWORD})
@@ -314,6 +317,56 @@ def _signout_checks():
     expect(frank.delete("/api/auth/account", json={"password": PASSWORD}).get_json()["status"] == "deleted",
            "the account is deleted")
     expect(copy.get("/api/auth/me").get_json()["user"] is None, "the copied cookie is not a login")
+
+
+def _training_limit_checks(client):
+    print("\nA run on the shared device has an end")
+    limit = app_module._SHARED_MAX_EPOCHS
+    r = _start(client, "TooLong", epochs=limit + 1)
+    expect(r.status_code == 400 and f"at most {limit:,} epochs" in r.get_json()["error"],
+           f"more than {limit:,} epochs on the shared device -> 400 with the limit in the message")
+    expect(not client.get("/api/training/active").get_json()["jobs"], "and nothing was started or queued")
+    dev = client.post("/api/devices", json={"nickname": "My box"}).get_json()["device"]
+    r = client.post("/api/training/start", json={"device_id": dev["id"]})
+    expect(r.status_code == 409, "the same run on one's own device is not refused for its length (offline -> 409)")
+    client.delete(f"/api/devices/{dev['id']}")
+
+    saved = app_module._SHARED_MAX_RUN_SECONDS
+    app_module._SHARED_MAX_RUN_SECONDS = 1
+    try:
+        r = _start(client, "Timed", epochs=limit)
+        expect(r.status_code == 200, f"{limit:,} epochs are accepted")
+        _idle(client)
+    finally:
+        app_module._SHARED_MAX_RUN_SECONDS = saved
+    last = client.get("/api/training/active").get_json().get("last_run") or {}
+    text = json.dumps(last)
+    expect(last.get("status") == "complete", f"a run past the time limit completes ({last.get('status')})")
+    expect("Stopped at epoch" in text and "at most" in text, "with a message that says it hit the time limit")
+    with app.app_context():
+        proj = Project.query.filter_by(name="Timed").first()
+    expect(proj is not None and 0 < proj.stopped_epoch < limit and len(json.loads(proj.history)) == proj.stopped_epoch,
+           "the epochs it trained are saved as a project")
+
+    import torch
+    from torch.utils.data import DataLoader, TensorDataset
+    from training_engine import create_model, train_model
+    X, y = torch.randn(4096, 4), torch.randint(0, 2, (4096,))
+    loader = DataLoader(TensorDataset(X, y), batch_size=1)
+
+    class _Quiet:
+        def emit(self, *a, **k):
+            pass
+
+        def sleep(self, n):
+            pass
+    try:
+        train_model(create_model("mlp", [8], 4, 2), loader, loader, "classification",
+                    {"epochs": 3}, _Quiet(), max_seconds=0.01)
+        message = ""
+    except ValueError as e:
+        message = str(e)
+    expect("One epoch takes longer" in message, "an epoch still going at twice the limit ends the run with an error")
 
 
 class _FakeClaude:

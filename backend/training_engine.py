@@ -560,7 +560,8 @@ def parse_weight_filename(filename):
 
 
 def train_model(model, train_loader, val_loader, task_type, config, socketio,
-                input_dim=None, output_dim=None, device=None, room=None):
+                input_dim=None, output_dim=None, device=None, room=None,
+                max_seconds=None):
     """
     Train the model and emit live updates via SocketIO.
     Runs in the calling thread (should be spawned as a background thread).
@@ -571,6 +572,12 @@ def train_model(model, train_loader, val_loader, task_type, config, socketio,
 
     `socketio` only needs `.emit(event, data, room=...)` and `.sleep(n)`, so a
     node agent can pass a thin relay adapter instead of a real server.
+
+    `max_seconds` bounds the run's wall-clock time (the shared server passes
+    one; a node agent training on its own machine does not). When an epoch ends
+    past it, training stops there and the run completes with the best weights so
+    far, like an early stop. An epoch that is still going at twice the limit is
+    abandoned with an error, since there is nothing finished to save.
 
     Returns a dict with the final outcome (history, metrics, weight filename) so
     the caller can persist a record. Returns None if training was externally stopped.
@@ -613,7 +620,10 @@ def train_model(model, train_loader, val_loader, task_type, config, socketio,
     patience_counter = 0
     best_model_state = None
     early_stopped = False
+    time_limited = False
     stopped_epoch = 0
+    run_start = time.time()
+    hard_deadline = run_start + 2 * max_seconds if max_seconds else None
 
     for epoch in range(1, epochs + 1):
         if _stop_training.is_set():
@@ -658,6 +668,11 @@ def train_model(model, train_loader, val_loader, task_type, config, socketio,
             if now - last_yield >= 0.1:
                 socketio.sleep(0)
                 last_yield = now
+            if hard_deadline and now > hard_deadline:
+                raise ValueError(
+                    f"One epoch takes longer than this server allows for a whole run "
+                    f"({int(max_seconds // 60)} minutes). Use a smaller dataset, a smaller "
+                    f"network or a larger batch size.")
 
         train_loss /= train_total
         train_acc = (train_correct / train_total * 100) if task_type == "classification" else None
@@ -752,6 +767,12 @@ def train_model(model, train_loader, val_loader, task_type, config, socketio,
             stopped_epoch = epoch
             break
 
+        # ---- Time limit ----
+        if max_seconds and epoch < epochs and time.time() - run_start >= max_seconds:
+            time_limited = True
+            stopped_epoch = epoch
+            break
+
     # Restore best model weights
     if best_model_state is not None:
         model.load_state_dict(best_model_state)
@@ -770,9 +791,15 @@ def train_model(model, train_loader, val_loader, task_type, config, socketio,
 
     final_val_acc = history[-1]["val_acc"] if history else None
 
+    if time_limited:
+        message = (f"Stopped at epoch {stopped_epoch} of {epochs}: a run on this server "
+                   f"may take at most {int(max_seconds // 60)} minutes. The best weights so far are saved.")
+    elif early_stopped:
+        message = f"Early stopping at epoch {stopped_epoch} (patience: {es_patience})"
+    else:
+        message = "Training complete!"
     complete_data = {
-        "message": "Training complete!" if not early_stopped
-                   else f"Early stopping at epoch {stopped_epoch} (patience: {es_patience})",
+        "message": message,
         "model_path": model_path,
         "weight_filename": weight_filename,
         "final_train_loss": round(train_loss, 6),
@@ -784,8 +811,10 @@ def train_model(model, train_loader, val_loader, task_type, config, socketio,
         "output_dim": output_dim,
         "history": history,
     }
-    if early_stopped:
+    if early_stopped or time_limited:
         complete_data["stopped_epoch"] = stopped_epoch
+    if time_limited:
+        complete_data["time_limited"] = True
     complete_data["device"] = str(device)
     socketio.emit("training_complete", complete_data, room=room)
     return complete_data
