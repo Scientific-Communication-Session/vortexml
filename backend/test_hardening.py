@@ -119,6 +119,8 @@ def main():
     expect(dave.get("/api/auth/me").get_json()["user"]["email"] == "dave@example.com",
            "the new account's own browser is signed in")
 
+    _signout_checks()
+
     print("\nSigned out is an answer, not an error")
     anon = _visitor()
     me = anon.get("/api/auth/me")
@@ -265,6 +267,53 @@ def main():
     os.unlink(_TMPDB.name)
     print(f"\n{'All checks passed' if not _failures else f'{_failures} check(s) FAILED'}")
     sys.exit(1 if _failures else 0)
+
+
+def _copy_of(client):
+    """Another browser holding a copy of this one's session cookie."""
+    thief = _visitor()
+    thief.set_cookie("session", client.get_cookie("session").value)
+    return thief
+
+
+def _signout_checks():
+    print("\nSigning out ends every copy of the session cookie")
+    erin = _signup("erin@example.com")
+    stolen = _copy_of(erin)
+    laptop = _signin("erin@example.com")
+    expect(stolen.get("/api/auth/me").get_json()["user"]["email"] == "erin@example.com",
+           "a copied cookie is a login while the session lasts")
+    erin.post("/api/auth/logout")
+    expect(erin.get("/api/auth/me").get_json()["user"] is None, "the browser that signed out is signed out")
+    expect(stolen.get("/api/auth/me").get_json()["user"] is None, "the copy of its cookie is signed out too")
+    expect(stolen.get("/api/auth/export").status_code == 401, "and cannot read the account's data")
+    expect(laptop.get("/api/auth/me").get_json()["user"] is None,
+           "signing out signs out the account's other browsers")
+    again = _signin("erin@example.com")
+    expect(again.get("/api/auth/me").get_json()["user"]["email"] == "erin@example.com",
+           "signing in again works")
+    expect(stolen.get("/api/auth/me").get_json()["user"] is None, "and does not bring the old copy back")
+    sock = socketio.test_client(app, flask_test_client=_copy_of(again))
+    _jobs["erinsjob0001"] = {"job_id": "erinsjob0001", "state_key": f"user:{_uid('erin@example.com')}"}
+    try:
+        expect(sock.emit("subscribe_job", {"job_id": "erinsjob0001"}, callback=True) is True,
+               "a socket of the signed-in account may watch its run")
+        again.post("/api/auth/logout")
+        expect(sock.emit("subscribe_job", {"job_id": "erinsjob0001"}, callback=True) is False,
+               "after the sign-out, a socket opened before it may not")
+    finally:
+        _jobs.pop("erinsjob0001", None)
+        sock.disconnect()
+
+    print("\nDeleting an account ends every copy of its cookie first")
+    frank = _signup("frank@example.com")
+    copy = _copy_of(frank)
+    with app.app_context():
+        before = User.query.filter_by(email="frank@example.com").first().session_version
+    expect(before == 0, "a new account starts at session version 0")
+    expect(frank.delete("/api/auth/account", json={"password": PASSWORD}).get_json()["status"] == "deleted",
+           "the account is deleted")
+    expect(copy.get("/api/auth/me").get_json()["user"] is None, "the copied cookie is not a login")
 
 
 class _FakeClaude:

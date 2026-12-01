@@ -25,6 +25,9 @@ class User(db.Model):
     username = db.Column(db.String(80), unique=True, nullable=False)
     password_hash = db.Column(db.String(256), nullable=False)
     is_beginner = db.Column(db.Boolean, nullable=True) # Null until survey is completed
+    # Part of every session's mark (see app._session_mark). Raising it signs out
+    # every cookie issued before, including copies of it kept somewhere else.
+    session_version = db.Column(db.Integer, nullable=False, default=0, server_default="0")
 
     projects = db.relationship('Project', backref='user', lazy='dynamic',
                                cascade='all, delete-orphan')

@@ -216,6 +216,7 @@ def _ensure_columns():
     wanted = {
         "conversations": [("reasoning", f"BOOLEAN NOT NULL DEFAULT {false_lit}")],
         "chat_messages": [("reasoning", "TEXT")],
+        "users": [("session_version", "INTEGER NOT NULL DEFAULT 0")],
     }
     for table, cols in wanted.items():
         if not insp.has_table(table):
@@ -284,15 +285,33 @@ def _session_mark(user):
     The cookie used to carry only `user_id`. SQLite hands a deleted account's
     id to the next person who registers, so a cookie kept from a deleted
     account signed its holder in as that newcomer. The mark changes with the
-    account (and with its password), and a session without the right one is
-    not a login.
+    account, with its password and with its session version, and a session
+    without the right one is not a login.
     """
-    return hashlib.sha256(f"{user.id}:{user.password_hash}".encode()).hexdigest()[:24]
+    raw = f"{user.id}:{user.password_hash}"
+    if user.session_version:
+        # Version 0 keeps the old mark, so the cookies issued before versions
+        # existed stay signed in when this is deployed.
+        raw += f":{user.session_version}"
+    return hashlib.sha256(raw.encode()).hexdigest()[:24]
 
 
 def _sign_in(user):
     session["user_id"] = user.id
     session["user_mark"] = _session_mark(user)
+
+
+def _revoke_sessions(user):
+    """Sign out every session of this account, everywhere.
+
+    Sessions are signed cookies: clearing the one in this browser does nothing
+    to a copy of it (a stolen cookie, another browser). Raising the version
+    changes the mark every request is checked against, so all of them stop
+    being logins at once. Call it on sign-out, on a password change and when
+    the account is deleted.
+    """
+    user.session_version = (user.session_version or 0) + 1
+    db.session.commit()
 
 
 @app.before_request
@@ -544,6 +563,10 @@ def get_me():
 
 @app.route("/api/auth/logout", methods=["POST"])
 def logout():
+    uid = session.get("user_id")
+    user = db.session.get(User, uid) if uid is not None else None
+    if user is not None:
+        _revoke_sessions(user)
     session.pop("user_id", None)
     session.pop("user_mark", None)
     return jsonify({"message": "Logged out successfully"})
@@ -647,6 +670,9 @@ def delete_account():
         return jsonify({"error": "That password is not correct."}), 403
 
     key = f"user:{user.id}"
+    # Before anything else: no other copy of a cookie for this account may act
+    # while (or after) it is being taken apart.
+    _revoke_sessions(user)
 
     # 1. Work in flight: leave every queue, stop every running job.
     for device_id, q in list(_queues.items()):
@@ -3225,8 +3251,11 @@ def on_subscribe_job(data):
     Only the job's owner may join its room — otherwise any connected client
     could subscribe to another user's training stream by guessing a job id.
     """
-    job_id = (data or {}).get("job_id")
-    if not job_id:
+    # The socket's copy of the session was taken when it connected; a sign-out
+    # since then must count here too.
+    _drop_stale_login()
+    job_id = data.get("job_id") if isinstance(data, dict) else None
+    if not isinstance(job_id, str) or not job_id:
         return
     job = _find_job(job_id)
     # Allow the join only if the caller's working-state key matches the job's

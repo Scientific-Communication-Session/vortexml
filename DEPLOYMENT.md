@@ -287,7 +287,10 @@ owner's jobs. Queued runs keep a private copy of their dataset.
   back to one shared bucket.
 - **Sessions** carry the account id and a mark derived from that account. A
   cookie whose account is gone, or was replaced by another with the same id,
-  or whose password changed, is no longer a login.
+  or whose password changed, is no longer a login. The mark also includes the
+  account's `session_version`, which signing out and deleting the account
+  raise: that ends every copy of the cookie, so signing out in one browser
+  signs the account out in all of them.
 - **Uploads and weights** are stored under names with a random part; the name
   a person sees is kept separately. Nothing a caller names can land on top of
   an existing file. An uploaded dataset is deleted when it is replaced, when
