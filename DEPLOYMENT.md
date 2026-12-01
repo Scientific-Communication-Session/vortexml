@@ -296,6 +296,13 @@ owner's jobs. Queued runs keep a private copy of their dataset.
   an existing file. An uploaded dataset is deleted when it is replaced, when
   the dataset is reset, when its run ends, when its owner's state expires, or
   when the server starts (nothing in memory points at it any more).
+- **Upload limits** live in `backend/upload_limits.py`, on top of the 100 MB
+  request cap: a dataset file is at most 50 MB and its table at most 1,000,000
+  rows, 2,000 columns and 20,000,000 cells; a knowledge-base document at most
+  25 MB and 2,000,000 characters of text (a PDF at most 2,000 pages), and one
+  knowledge base at most 5,000 passages; a prediction file at most 10 MB. An
+  .xlsx, .docx or .pptx that unpacks to more than 200 MB is refused before it
+  is parsed. Each is a 400 that says which limit it hit.
 - **Node events** (`node_relay`, `node_complete`, …) are only accepted from the
   socket that registered as the node the run was sent to.
 - **Runs on the shared device** have at most 5,000 epochs (more is a 400) and

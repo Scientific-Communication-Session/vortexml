@@ -46,6 +46,7 @@ from auto_config_rules import (
 import rag
 import claude_models
 import demo_data
+import upload_limits
 from system_stats import SystemMonitor, sample as sample_stats
 
 # Run blocking hardware sampling (ioreg/nvidia-smi subprocesses, IOKit ctypes)
@@ -379,6 +380,7 @@ _MAX_ACTIVE_JOBS = 3         # one caller's runs, training + waiting, at a time
 _MAX_QUEUE_LENGTH = 25       # runs waiting for one device
 _MAX_LAYER_PRODUCT = 10_000_000   # sum of (width × next width) over a network's layers
 _MAX_MODEL_PARAMS = 50_000_000    # checked on the built model, for the shared device
+_MAX_PREDICT_ROWS = 5000          # rows in one prediction request
 # The shared device is one machine everybody waits for. A personal node trains
 # whatever its owner asks; here a run has an end. The epoch cap refuses the
 # request up front; the time cap ends a run that is slow per epoch (it completes
@@ -1760,19 +1762,27 @@ def predict_project(project_id):
         if not f.filename.lower().endswith((".csv", ".xlsx", ".xls")):
             return jsonify({"error": "Only CSV/Excel files are supported"}), 400
         try:
+            upload_limits.check_file_size(upload_limits.stream_size(f),
+                                          upload_limits.MAX_PREDICT_FILE_BYTES)
+        except ValueError as e:
+            return jsonify({"error": str(e)}), 400
+        try:
             import pandas as pd
             if f.filename.lower().endswith(".csv"):
                 # Match the dataset pipeline's robust read: many real-world CSVs
                 # (Excel exports) are Windows-1252/Latin-1, not UTF-8, so a strict
                 # read would 400 on a file that trained fine. Latin-1 maps all 256
                 # byte values and never fails to decode.
+                # One row past the limit is enough to know it is too many.
                 data = f.read()
                 try:
-                    df = pd.read_csv(io.BytesIO(data))
+                    df = pd.read_csv(io.BytesIO(data), nrows=_MAX_PREDICT_ROWS + 1)
                 except UnicodeDecodeError:
-                    df = pd.read_csv(io.BytesIO(data), encoding="latin-1")
+                    df = pd.read_csv(io.BytesIO(data), encoding="latin-1", nrows=_MAX_PREDICT_ROWS + 1)
             else:
-                df = pd.read_excel(f, engine="openpyxl")
+                data = f.read()
+                upload_limits.check_zip_container(data, f.filename)
+                df = pd.read_excel(io.BytesIO(data), engine="openpyxl", nrows=_MAX_PREDICT_ROWS + 1)
             rows = df.to_dict(orient="records")
         except Exception as e:
             return jsonify({"error": f"Could not read file: {e}"}), 400
@@ -1786,8 +1796,8 @@ def predict_project(project_id):
 
     if not rows:
         return jsonify({"error": "No input rows provided"}), 400
-    if len(rows) > 5000:
-        return jsonify({"error": "Too many rows (max 5000 per request)"}), 400
+    if len(rows) > _MAX_PREDICT_ROWS:
+        return jsonify({"error": f"Too many rows (max {_MAX_PREDICT_ROWS} per request)"}), 400
 
     # Which device runs the forward pass? None / shared → here; a personal node
     # → ship the model + rows to that node and relay the result back.
@@ -1989,6 +1999,13 @@ def add_kb_documents(kb_id):
     if not files:
         return jsonify({"error": "No files provided"}), 400
 
+    for f in files:
+        try:
+            upload_limits.check_file_size(upload_limits.stream_size(f),
+                                          upload_limits.MAX_DOCUMENT_FILE_BYTES, f"'{f.filename}'")
+        except ValueError as e:
+            return jsonify({"error": str(e)}), 400
+
     store = rag.KBStore(kb_id)
     chunks = store.load_chunks()
     next_id = max((c["id"] for c in chunks), default=-1) + 1
@@ -1996,9 +2013,23 @@ def add_kb_documents(kb_id):
     for f in files:
         try:
             text = rag.extract_text(f.filename, f.read())
+            upload_limits.check_document_text(text, f.filename)
         except ValueError as e:
+            db.session.rollback()
             return jsonify({"error": str(e)}), 400
+        except Exception as e:
+            # A damaged file makes the parsers raise all sorts of things; it is
+            # still the file's fault, not the server's.
+            db.session.rollback()
+            logger.info("could not extract text from %r: %s", f.filename, e)
+            return jsonify({"error": f"Could not read '{f.filename}'. Is the file damaged?"}), 400
         doc_chunks = rag.chunk_text(text, kb.chunk_size, kb.overlap)
+        if len(chunks) + len(doc_chunks) > upload_limits.MAX_KB_CHUNKS:
+            db.session.rollback()
+            return jsonify({"error": f"A knowledge base holds at most "
+                                     f"{upload_limits.MAX_KB_CHUNKS:,} passages, and "
+                                     f"'{f.filename}' would take it past that. Put it in "
+                                     f"a new knowledge base, or use larger chunks."}), 400
         if not doc_chunks:
             continue
         doc = Document(kb_id=kb.id, filename=f.filename[:255],
@@ -3242,7 +3273,7 @@ def download_agent(device_id):
                 z.write(p, arcname=fn)
         # Backend modules the agent reuses verbatim.
         for fn in ("training_engine.py", "data_processor.py", "device_specs.py",
-                   "system_stats.py", "rag.py"):
+                   "system_stats.py", "rag.py", "upload_limits.py"):
             z.write(os.path.join(backend_dir, fn), arcname=fn)
         # Per-device config — the API key that pairs this machine to the account.
         z.writestr("node_config.json", _json.dumps(node_config, indent=2))

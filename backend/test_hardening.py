@@ -28,6 +28,7 @@ import app as app_module                                                        
 from app import app, socketio, limiter, _jobs, _device_busy, _states, UPLOAD_DIR   # noqa: E402
 import claude_models                                                                 # noqa: E402
 import rag                                                                           # noqa: E402
+import upload_limits                                                                 # noqa: E402
 from models import User, Project, SalesInquiry                                       # noqa: E402
 from training_engine import WEIGHTS_DIR                                              # noqa: E402
 
@@ -260,6 +261,7 @@ def main():
         expect("diverged" in json.dumps(last).lower(), "with a message that says it diverged")
 
     _training_limit_checks(bob)
+    _upload_limit_checks(bob)
 
     for c in (alice, bob, dave):
         c.delete("/api/auth/account", json={"password": PASSWORD})
@@ -367,6 +369,112 @@ def _training_limit_checks(client):
     except ValueError as e:
         message = str(e)
     expect("One epoch takes longer" in message, "an epoch still going at twice the limit ends the run with an error")
+
+
+class _limits:
+    """Lower some upload limits for a block, so the test need not send 50 MB."""
+
+    def __init__(self, **values):
+        self.values = values
+
+    def __enter__(self):
+        self.saved = {k: getattr(upload_limits, k) for k in self.values}
+        for k, v in self.values.items():
+            setattr(upload_limits, k, v)
+
+    def __exit__(self, *exc):
+        for k, v in self.saved.items():
+            setattr(upload_limits, k, v)
+
+
+def _zip_bomb(member, size):
+    """An office file of a few hundred KB that unpacks to `size` bytes."""
+    import zipfile
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        with zf.open(member, "w") as f:
+            block = b"\0" * (1024 * 1024)
+            for _ in range(size // len(block)):
+                f.write(block)
+    return buf.getvalue()
+
+
+def _upload(client, data, name, url="/api/upload"):
+    return client.post(url, data={"file": (io.BytesIO(data), name)}, content_type="multipart/form-data")
+
+
+def _upload_limit_checks(client):
+    print("\nUploads have limits beyond the request size")
+    before = set(os.listdir(UPLOAD_DIR))
+    bomb = _zip_bomb("xl/worksheets/sheet1.xml", upload_limits.MAX_UNZIPPED_BYTES + 1024 * 1024)
+    r = _upload(client, bomb, "sheet.xlsx")
+    expect(r.status_code == 400 and "unpacks to" in r.get_json()["error"],
+           f"a {len(bomb) // 1024} KB .xlsx that unpacks past the limit -> 400")
+    with _limits(MAX_DATASET_FILE_BYTES=1024):
+        r = _upload(client, b"a,b\n" + b"1,2\n" * 600, "big.csv")
+    expect(r.status_code == 400 and "the limit is" in r.get_json()["error"], "a dataset over the file limit -> 400")
+    with _limits(MAX_DATASET_ROWS=10):
+        r = _upload(client, b"a,b\n" + b"1,2\n" * 20, "rows.csv")
+        expect(r.status_code == 400 and "20 rows" in r.get_json()["error"], "a CSV over the row limit -> 400")
+        r = _upload(client, json.dumps([{"a": i} for i in range(20)]).encode(), "rows.json")
+        expect(r.status_code == 400, "so is a converted JSON table")
+        import pandas as pd
+        pq = io.BytesIO()
+        pd.DataFrame({"a": range(20), "b": range(20)}).to_parquet(pq)
+        r = _upload(client, pq.getvalue(), "rows.parquet")
+        expect(r.status_code == 400 and "20 rows" in r.get_json()["error"], "and a Parquet file, from its metadata")
+    with _limits(MAX_DATASET_COLUMNS=3):
+        r = _upload(client, b"a,b,c,d\n1,2,3,4\n5,6,7,8\n", "wide.csv")
+    expect(r.status_code == 400 and "columns" in r.get_json()["error"], "a table over the column limit -> 400")
+    expect(set(os.listdir(UPLOAD_DIR)) == before, "no refused upload is left on disk")
+    r = _upload(client, b"a,b\n1,2\n3,4\n5,6\n", "fine.csv")
+    expect(r.status_code == 200, "a small table is still accepted")
+
+    print("\nKnowledge-base documents have limits")
+    kb = client.post("/api/rag/kb", json={"name": "Limits"}).get_json()["knowledge_base"]
+    docs = f"/api/rag/kb/{kb['id']}/documents"
+    r = _upload(client, _zip_bomb("word/document.xml", upload_limits.MAX_UNZIPPED_BYTES + 1024 * 1024),
+                "bomb.docx", docs)
+    expect(r.status_code == 400 and "unpacks to" in r.get_json()["error"], "a .docx that unpacks past the limit -> 400")
+    with _limits(MAX_DOCUMENT_FILE_BYTES=1024):
+        r = _upload(client, b"x" * 2048, "big.txt", docs)
+    expect(r.status_code == 400 and "the limit is" in r.get_json()["error"], "a document over the file limit -> 400")
+    with _limits(MAX_DOCUMENT_CHARS=100):
+        r = _upload(client, b"word " * 50, "long.txt", docs)
+    expect(r.status_code == 400 and "characters" in r.get_json()["error"], "a document with too much text -> 400")
+    import pypdf
+    pdf = io.BytesIO()
+    writer = pypdf.PdfWriter()
+    for _ in range(3):
+        writer.add_blank_page(100, 100)
+    writer.write(pdf)
+    with _limits(MAX_PDF_PAGES=2):
+        r = _upload(client, pdf.getvalue(), "pages.pdf", docs)
+    expect(r.status_code == 400 and "3 pages" in r.get_json()["error"], "a PDF over the page limit -> 400")
+    r = _upload(client, b"%PDF-1.4 this is not really a pdf", "broken.pdf", docs)
+    expect(r.status_code == 400, f"a damaged PDF -> 400, not a server error ({r.status_code})")
+    text = ("A paragraph about neural networks and how they learn. " * 30 + "\n\n") * 10
+    with _limits(MAX_KB_CHUNKS=5):
+        r = _upload(client, text.encode(), "many.txt", docs)
+    expect(r.status_code == 400 and "at most 5 passages" in r.get_json()["error"],
+           "a document that takes a knowledge base past its passage limit -> 400")
+    r = _upload(client, b"Backpropagation computes gradients layer by layer.", "ok.txt", docs)
+    expect(r.status_code == 200 and r.get_json()["knowledge_base"]["n_docs"] == 1,
+           "a small document is still added, and only it was kept")
+
+    print("\nPrediction files have limits")
+    with app.app_context():
+        pid = Project.query.filter_by(user_id=_uid(_email_of(client))).first().id
+    url = f"/api/projects/{pid}/predict"
+    with _limits(MAX_PREDICT_FILE_BYTES=1024):
+        r = _upload(client, b"a,b\n" + b"1,2\n" * 600, "rows.csv", url)
+    expect(r.status_code == 400 and "the limit is" in r.get_json()["error"], "a prediction file over the size limit -> 400")
+    r = _upload(client, b"a,b\n" + b"1,2\n" * 5001, "rows.csv", url)
+    expect(r.status_code == 400 and "Too many rows" in r.get_json()["error"], "more than 5000 rows -> 400")
+
+
+def _email_of(client):
+    return client.get("/api/auth/me").get_json()["user"]["email"]
 
 
 class _FakeClaude:

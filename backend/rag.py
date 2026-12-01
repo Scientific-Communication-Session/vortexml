@@ -60,8 +60,10 @@ def extract_text(filename, raw_bytes):
     best-effort utf-8 'ignore' decode (the original behaviour).
     """
     import io
+    import upload_limits
 
     ext = "." + filename.lower().rsplit(".", 1)[-1] if "." in filename else ""
+    upload_limits.check_zip_container(raw_bytes, filename)
 
     # Plain-text-ish formats: decode directly. (.csv/.tsv/.json are already
     # human-readable, so feeding the raw text to the chunker keeps every value
@@ -89,7 +91,20 @@ def extract_text(filename, raw_bytes):
                              "(pip install pypdf). Upload .txt/.md/.csv instead.")
         import pypdf
         reader = pypdf.PdfReader(io.BytesIO(raw_bytes))
-        return "\n\n".join((page.extract_text() or "") for page in reader.pages)
+        if len(reader.pages) > upload_limits.MAX_PDF_PAGES:
+            raise ValueError(f"'{filename}' has {len(reader.pages):,} pages; the limit is "
+                             f"{upload_limits.MAX_PDF_PAGES:,}.")
+        parts, total = [], 0
+        for page in reader.pages:
+            text = page.extract_text() or ""
+            total += len(text)
+            if total > upload_limits.MAX_DOCUMENT_CHARS:
+                # Stop at the page that crosses the limit, not after the last one.
+                raise ValueError(f"'{filename}' holds more than "
+                                 f"{upload_limits.MAX_DOCUMENT_CHARS:,} characters of text, the "
+                                 f"limit for one document. Split it into smaller files.")
+            parts.append(text)
+        return "\n\n".join(parts)
 
     if ext == ".docx":
         try:

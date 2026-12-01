@@ -14,6 +14,8 @@ from werkzeug.utils import secure_filename
 import torch
 from torch.utils.data import DataLoader, TensorDataset
 
+import upload_limits
+
 UPLOAD_DIR = os.path.join(os.path.dirname(__file__), "uploads")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
@@ -43,6 +45,10 @@ def _to_dataframe(filepath, ext):
     rather than an ImportError 500. Formats with no tabular content raise
     ValueError explaining there's no table to train on.
     """
+    # An office file is a zip archive: refuse one that unpacks to more than we
+    # will parse before a parser starts unpacking it.
+    upload_limits.check_zip_container(filepath, "upload" + ext)
+
     if ext == ".tsv":
         return pd.read_csv(filepath, sep="\t")
 
@@ -85,6 +91,11 @@ def _to_dataframe(filepath, ext):
 
     if ext == ".parquet":
         try:
+            import pyarrow.parquet as pq
+            meta = pq.ParquetFile(filepath).metadata
+            # Columnar compression is very good: check the shape it declares
+            # before materialising it.
+            upload_limits.check_table_shape(meta.num_rows, meta.num_columns)
             return pd.read_parquet(filepath)
         except ImportError:
             raise ValueError("Reading .parquet files needs the 'pyarrow' "
@@ -150,6 +161,8 @@ def save_uploaded_file(file_storage):
     written out as CSV so the downstream analyze/prepare pipeline keeps working.
     """
     filename = safe_filename(file_storage.filename)
+    upload_limits.check_file_size(upload_limits.stream_size(file_storage),
+                                  upload_limits.MAX_DATASET_FILE_BYTES, "This dataset")
     # Stored under a random prefix. The folder is shared by everyone: under the
     # plain name, two people uploading `data.csv` overwrote each other, and the
     # first run to finish deleted the file the other still needed. The name the
@@ -167,6 +180,7 @@ def save_uploaded_file(file_storage):
     if ext in TABULAR_EXTS:
         try:
             df = _to_dataframe(filepath, ext)
+            upload_limits.check_table_shape(*df.shape)
         except Exception:
             # Clean up the original upload on any failure so we don't leave a
             # stray non-CSV in the uploads dir, then re-raise for the caller.
@@ -203,8 +217,12 @@ def _read_csv(path):
 
 
 def analyze_dataset(csv_path):
-    """Analyze a CSV and return metadata for the Dataset Designer UI."""
+    """Analyze a CSV and return metadata for the Dataset Designer UI.
+
+    This is the first read of every uploaded dataset, so it is also where a
+    table too large to train on here is refused (ValueError -> 400)."""
     df = _read_csv(csv_path)
+    upload_limits.check_table_shape(*df.shape)
 
     columns = []
     for col in df.columns:
