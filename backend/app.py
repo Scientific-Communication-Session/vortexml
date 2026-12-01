@@ -90,6 +90,44 @@ def _json_body():
     return body if isinstance(body, dict) else {}
 
 
+class _BadField(ValueError):
+    """A JSON field of the wrong type; answered as a 400 (see the handler)."""
+
+
+_KIND_NAMES = {str: "text", int: "a whole number", list: "a list", bool: "true or false"}
+_MAX_DB_ID = 2 ** 63 - 1
+
+
+def _field(data, name, kind, default=None):
+    """`data[name]` when it is a `kind`; `default` when it is absent or null.
+
+    Any other value raises _BadField, which becomes a 400 that names the field.
+    Without this a list where text was expected reached `.strip()`, a dict
+    reached a `dict` lookup, and the caller got a 500.
+    """
+    value = data.get(name)
+    if value is None:
+        return default
+    if not isinstance(value, kind) or (kind is int and isinstance(value, bool)):
+        raise _BadField(f"{name} must be {_KIND_NAMES[kind]}.")
+    return value
+
+
+def _id_field(data, name):
+    """An optional database id: None, or a positive whole number that fits one."""
+    value = _field(data, name, int)
+    if value is not None and not (1 <= value <= _MAX_DB_ID):
+        raise _BadField(f"{name} is not a valid id.")
+    return value
+
+
+def _str_list_field(data, name, default=None):
+    value = _field(data, name, list, default)
+    if value is not None and not all(isinstance(v, str) for v in value):
+        raise _BadField(f"{name} must be a list of column names.")
+    return value
+
+
 def _internal_error(context, exc, status=500, public_msg=None):
     """Log the full exception server-side and return a generic client error.
 
@@ -195,6 +233,11 @@ def _handle_rate_limited(e):
 @app.errorhandler(413)
 def _handle_too_large(e):
     return jsonify({"error": "That upload is too large (100 MB maximum)."}), 413
+
+
+@app.errorhandler(_BadField)
+def _handle_bad_field(e):
+    return jsonify({"error": str(e)}), 400
 
 
 @app.errorhandler(500)
@@ -797,8 +840,8 @@ def configure_dataset():
     if not data:
         return jsonify({"error": "No JSON body"}), 400
 
-    feature_cols = data.get("feature_cols", [])
-    target_col = data.get("target_col")
+    feature_cols = _str_list_field(data, "feature_cols", [])
+    target_col = _field(data, "target_col", str)
 
     if not feature_cols:
         return jsonify({"error": "Select at least one feature column"}), 400
@@ -841,8 +884,10 @@ def dataset_health_route():
     feature_cols = body.get("feature_cols")
     if not isinstance(feature_cols, list):
         feature_cols = st.get("feature_cols") or []
+    if not all(isinstance(c, str) for c in feature_cols):
+        feature_cols = st.get("feature_cols") or []
     target_col = body.get("target_col")
-    if target_col is None:
+    if not isinstance(target_col, str):
         target_col = st.get("target_col")
     try:
         result = dataset_health(st["dataset_path"], feature_cols, target_col)
@@ -919,6 +964,9 @@ def configure_model():
     if not isinstance(early_stopping, dict):
         early_stopping = {}
 
+    for name, value in (("arch_type", arch_type), ("optimizer", optimizer), ("activation", activation)):
+        if not isinstance(value, str):
+            return jsonify({"error": f"{name} must be text."}), 400
     if arch_type not in MODEL_REGISTRY:
         return jsonify({"error": f"Unknown architecture: {arch_type}"}), 400
 
@@ -1001,14 +1049,14 @@ def start_training():
         return jsonify({"error": "Model not configured"}), 400
 
     body = _json_body()
-    device_id = body.get("device_id")
-    socket_id = body.get("socket_id")
+    device_id = _id_field(body, "device_id")
+    socket_id = _field(body, "socket_id", str)
 
     # Resolve the target device (a null device_id means the shared M4).
     if device_id is None:
         device = Device.query.filter_by(is_shared=True).first()
     else:
-        device = Device.query.get(device_id)
+        device = db.session.get(Device, device_id)
     if device is None:
         return jsonify({"error": "Device not found"}), 404
 
@@ -1381,7 +1429,7 @@ def demo_load():
     and they pick the columns and build the model themselves.
     """
     body = _json_body()
-    key = body.get("key")
+    key = _field(body, "key", str)
     entry = demo_data.get_demo(key)
     src = demo_data.demo_path(key)
     if not entry or not src:
@@ -1588,13 +1636,9 @@ def compare_projects():
     if err:
         return err
     body = _json_body()
-    raw_ids = body.get("ids") or []
-    ids = []
-    for i in raw_ids:
-        try:
-            ids.append(int(i))
-        except (TypeError, ValueError):
-            continue
+    raw_ids = _field(body, "ids", list, [])
+    ids = [i for i in raw_ids
+           if isinstance(i, int) and not isinstance(i, bool) and 1 <= i <= _MAX_DB_ID]
     ids = ids[:8]  # cap overlay
     if not ids:
         return jsonify({"projects": []})
@@ -1945,8 +1989,8 @@ def create_kb():
     if err:
         return err
     data = _json_body()
-    name = ((data.get("name") or "").strip() or "Knowledge Base")[:120]
-    embedder = data.get("embedder", "tfidf")
+    name = (_field(data, "name", str, "").strip() or "Knowledge Base")[:120]
+    embedder = _field(data, "embedder", str, "tfidf")
     if embedder not in rag.EMBEDDERS:
         return jsonify({"error": f"Unknown embedder: {embedder}"}), 400
     if not rag.embedder_available(embedder):
@@ -2069,7 +2113,9 @@ def _resolve_rag_device(device_id, user_id):
     None, else a device the user owns. Returns (device, error_response)."""
     if device_id is None:
         return Device.query.filter_by(is_shared=True).first(), None
-    device = Device.query.get(device_id)
+    if not isinstance(device_id, int) or isinstance(device_id, bool) or not (1 <= device_id <= _MAX_DB_ID):
+        return None, (jsonify({"error": "device_id is not a valid id."}), 400)
+    device = db.session.get(Device, device_id)
     if device is None:
         return None, (jsonify({"error": "Device not found"}), 404)
     if not device.is_shared and device.user_id != user_id:
@@ -2128,9 +2174,9 @@ def rag_download_model(device_id):
     if derr:
         return derr
     data = _json_body()
-    backend = data.get("backend")
-    model = data.get("model")
-    socket_id = data.get("socket_id")
+    backend = _field(data, "backend", str)
+    model = _field(data, "model", str)
+    socket_id = _field(data, "socket_id", str)
     if backend not in rag.BACKENDS or not model:
         return jsonify({"error": "backend and model are required"}), 400
     if not rag.BACKENDS[backend].get("local"):
@@ -2194,11 +2240,11 @@ def rag_cancel_download(device_id):
     if derr:
         return derr
     data = _json_body()
-    job_id = data.get("job_id")
+    job_id = _field(data, "job_id", str)
     if not job_id:
         return jsonify({"error": "job_id is required"}), 400
 
-    entry = _rag_download_cancels.get(job_id) if isinstance(job_id, str) else None
+    entry = _rag_download_cancels.get(job_id)
     if entry is None or entry.get("user_id") != user.id:
         # Already finished/cancelled (or someone else's) — answer as for a
         # download that is over, so the UI can reset.
@@ -2262,12 +2308,12 @@ def query_kb(kb_id):
         return jsonify({"error": "Knowledge base not found"}), 404
 
     data = _json_body()
-    query = (data.get("query") or "").strip()
+    query = _field(data, "query", str, "").strip()
     if not query:
         return jsonify({"error": "query is required"}), 400
-    backend = data.get("backend") or rag.default_backend()
-    model = data.get("model") or None
-    socket_id = data.get("socket_id")
+    backend = _field(data, "backend", str) or rag.default_backend()
+    model = _field(data, "model", str) or None
+    socket_id = _field(data, "socket_id", str)
     try:
         top_k = max(1, min(12, int(data.get("top_k", 4))))
         temperature = max(0.0, min(1.5, float(data.get("temperature", 0.2))))
@@ -2352,14 +2398,14 @@ def create_conversation():
     if err:
         return err
     data = _json_body()
-    backend = data.get("backend") or rag.default_backend()
+    backend = _field(data, "backend", str) or rag.default_backend()
     conv = Conversation(
         user_id=user.id,
-        title=((data.get("title") or "").strip() or "New chat")[:200],
-        backend=backend,
-        model=(data.get("model") or None),
-        device_id=data.get("device_id"),
-        kb_id=data.get("kb_id"),
+        title=(_field(data, "title", str, "").strip() or "New chat")[:200],
+        backend=backend[:40],
+        model=(_field(data, "model", str) or "")[:200] or None,
+        device_id=_id_field(data, "device_id"),
+        kb_id=_id_field(data, "kb_id"),
         reasoning=bool(data.get("reasoning", False)),
     )
     db.session.add(conv)
@@ -2388,14 +2434,15 @@ def update_conversation(conv_id):
         return jsonify({"error": "Conversation not found"}), 404
     data = _json_body()
     if "title" in data:
-        conv.title = ((data.get("title") or "").strip() or conv.title)[:200]
-    for field in ("backend", "model"):
-        if field in data:
-            setattr(conv, field, data.get(field))
+        conv.title = (_field(data, "title", str, "").strip() or conv.title)[:200]
+    if "backend" in data:
+        conv.backend = (_field(data, "backend", str) or rag.default_backend())[:40]
+    if "model" in data:
+        conv.model = (_field(data, "model", str) or "")[:200] or None
     if "device_id" in data:
-        conv.device_id = data.get("device_id")
+        conv.device_id = _id_field(data, "device_id")
     if "kb_id" in data:
-        conv.kb_id = data.get("kb_id")
+        conv.kb_id = _id_field(data, "kb_id")
     if "reasoning" in data:
         conv.reasoning = bool(data.get("reasoning"))
     db.session.commit()
@@ -2542,7 +2589,7 @@ def send_message(conv_id):
     if not conv:
         return jsonify({"error": "Conversation not found"}), 404
     data = _json_body()
-    content = (data.get("content") or "").strip()
+    content = _field(data, "content", str, "").strip()
     if not content:
         return jsonify({"error": "content is required"}), 400
     try:
@@ -3199,7 +3246,7 @@ def create_device():
     if err:
         return err
     data = _json_body()
-    nickname = ((data.get("nickname") or "").strip() or "My Device")[:80]
+    nickname = (_field(data, "nickname", str, "").strip() or "My Device")[:80]
     dev = Device(
         user_id=user.id,
         nickname=nickname,
@@ -3221,7 +3268,7 @@ def update_device(device_id):
     if not dev:
         return jsonify({"error": "Device not found"}), 404
     data = _json_body()
-    nickname = (data.get("nickname") or "").strip()
+    nickname = _field(data, "nickname", str, "").strip()
     if nickname:
         dev.nickname = nickname[:80]
         db.session.commit()
@@ -3327,11 +3374,12 @@ def on_subscribe_job(data):
 @socketio.on("node_register")
 def on_node_register(data):
     """A node agent identifies itself with its pairing token + specs."""
-    data = data or {}
+    data = data if isinstance(data, dict) else {}
     token = data.get("token")
-    specs = data.get("specs") or {}
+    specs = data.get("specs")
+    specs = specs if isinstance(specs, dict) else {}
     dev = (Device.query.filter_by(token=token, is_shared=False).first()
-           if token else None)
+           if isinstance(token, str) and token else None)
     if dev is None:
         emit("node_register_failed", {"error": "Unknown or revoked device token"})
         return
@@ -3356,8 +3404,9 @@ def on_node_register(data):
 def on_node_rag_inventory(data):
     """A node reports which models it has stored, so the catalog can show them."""
     dev_id = _node_sids.get(request.sid)
+    inventory = data.get("inventory") if isinstance(data, dict) else None
     if dev_id is not None and dev_id in _nodes:
-        _nodes[dev_id]["rag_inventory"] = (data or {}).get("inventory") or {}
+        _nodes[dev_id]["rag_inventory"] = inventory if isinstance(inventory, dict) else {}
 
 
 def _from_its_node(registry, data, pop=False):

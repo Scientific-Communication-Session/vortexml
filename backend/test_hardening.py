@@ -155,6 +155,8 @@ def main():
     r = v.post("/api/model/configure", json={"arch_type": "mlp", "layer_sizes": [8192] * 16})
     expect(r.status_code == 400, "sixteen layers of 8192 -> 400 (too large)")
 
+    _typed_field_checks(dave)
+
     print("\nRate limits count the visitor, not the proxy")
     limiter.reset()
     flood = _visitor()
@@ -545,6 +547,64 @@ def _node_event_checks():
         c.disconnect()
     for c in (gina, hugo):
         c.delete("/api/auth/account", json={"password": PASSWORD})
+
+
+def _typed_field_checks(client):
+    print("\nThe less central routes refuse wrongly typed fields with a 400")
+    client.post("/api/demo/load", json={"key": "iris"})
+    conv = client.post("/api/conversations", json={"title": "Typed"}).get_json()["conversation"]
+    kb = client.post("/api/rag/kb", json={"name": "Typed"}).get_json()["knowledge_base"]
+    dev = client.post("/api/devices", json={"nickname": "Typed"}).get_json()["device"]
+    huge = 10 ** 20
+    cases = [
+        ("POST", "/api/dataset/configure", {"feature_cols": [1, 2], "target_col": "species"}),
+        ("POST", "/api/dataset/configure", {"feature_cols": "sepal_length", "target_col": "species"}),
+        ("POST", "/api/dataset/configure", {"feature_cols": ["sepal_length"], "target_col": {"a": 1}}),
+        ("POST", "/api/model/configure", {"arch_type": ["mlp"]}),
+        ("POST", "/api/model/configure", {"arch_type": "mlp", "optimizer": {}}),
+        ("POST", "/api/model/configure", {"arch_type": "mlp", "activation": []}),
+        ("POST", "/api/training/start", {"device_id": [1]}),
+        ("POST", "/api/training/start", {"device_id": huge}),
+        ("POST", "/api/training/start", {"device_id": True}),
+        ("POST", "/api/demo/load", {"key": ["iris"]}),
+        ("POST", "/api/projects/compare", {"ids": 5}),
+        ("POST", "/api/rag/kb", {"name": 5}),
+        ("POST", "/api/rag/kb", {"embedder": ["tfidf"]}),
+        ("POST", f"/api/rag/kb/{kb['id']}/query", {"query": ["what"]}),
+        ("POST", f"/api/rag/kb/{kb['id']}/query", {"query": "what", "device_id": {"a": 1}}),
+        ("POST", f"/api/rag/devices/{dev['id']}/models/download", {"backend": ["ollama"], "model": "m"}),
+        ("POST", f"/api/rag/devices/{dev['id']}/models/download/cancel", {"job_id": {"a": 1}}),
+        ("POST", "/api/conversations", {"title": 5}),
+        ("POST", "/api/conversations", {"device_id": "2"}),
+        ("POST", "/api/conversations", {"kb_id": huge}),
+        ("POST", "/api/conversations", {"backend": ["cloud"]}),
+        ("PATCH", f"/api/conversations/{conv['id']}", {"title": True}),
+        ("PATCH", f"/api/conversations/{conv['id']}", {"kb_id": [1]}),
+        ("PATCH", f"/api/conversations/{conv['id']}", {"model": {}}),
+        ("POST", f"/api/conversations/{conv['id']}/message", {"content": ["hi"]}),
+        ("POST", "/api/devices", {"nickname": 5}),
+        ("PATCH", f"/api/devices/{dev['id']}", {"nickname": ["x"]}),
+    ]
+    for method, url, body in cases:
+        r = client.open(url, method=method, json=body)
+        if not expect(r.status_code in (400, 404), f"{method} {url} {json.dumps(body)} -> {r.status_code}"):
+            print("      ", r.get_data(as_text=True)[:200])
+    r = client.post("/api/dataset/health", json={"target_col": ["species"]})
+    expect(r.status_code == 200, "dataset health with a list for a target falls back to the saved one -> 200")
+    r = client.post("/api/projects/compare", json={"ids": [huge, "1", True]})
+    expect(r.status_code == 200 and r.get_json() == {"projects": []}, "compare ignores ids that are not ids")
+    r = client.post("/api/conversations", json={"title": "Fine", "device_id": None, "kb_id": None})
+    expect(r.status_code == 201, "null ids are still accepted")
+    for path in (f"/api/conversations/{conv['id']}", f"/api/conversations/{r.get_json()['conversation']['id']}",
+                 f"/api/rag/kb/{kb['id']}", f"/api/devices/{dev['id']}"):
+        client.delete(path)
+    agent = socketio.test_client(app, flask_test_client=_visitor())
+    agent.emit("node_register", {"token": ["x"], "specs": "y"})
+    agent.emit("node_rag_inventory", ["x"])
+    agent.emit("subscribe_job", "not an object")
+    expect(agent.is_connected() and any(m["name"] == "node_register_failed" for m in agent.get_received()),
+           "socket events with the wrong shapes are refused, not crashed on")
+    agent.disconnect()
 
 
 def _email_of(client):
